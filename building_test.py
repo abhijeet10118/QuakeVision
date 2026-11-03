@@ -11,7 +11,7 @@ model.load_state_dict(torch.load("building_unet.pth", map_location="cpu"))
 model.eval()
 prep = get_preprocessing_fn("resnet34", pretrained="imagenet")
 
-img = cv2.cvtColor(cv2.imread("before.png"), cv2.COLOR_BGR2RGB)
+img = cv2.cvtColor(cv2.imread("after.png"), cv2.COLOR_BGR2RGB)
 H, W = img.shape[:2]
 print("image size:", H, W)
 
@@ -33,5 +33,5 @@ over[mask > 0] = [0, 120, 255]
 heat = cv2.applyColorMap((prob * 255).astype(np.uint8), cv2.COLORMAP_JET)
 heat = cv2.cvtColor(heat, cv2.COLOR_BGR2RGB)
 out = np.hstack([img, heat, over])
-cv2.imwrite("building_test.png", cv2.cvtColor(out, cv2.COLOR_RGB2BGR))
+cv2.imwrite("building_test_after.png", cv2.cvtColor(out, cv2.COLOR_RGB2BGR))
 print("saved building_test.png")
