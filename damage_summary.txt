@@ -1,0 +1,23 @@
+Large buildings (>3000 px): 38 total      new score (old texture-only in brackets)
+  intact      5  (13%)    [5]
+  damaged    11  (29%)    [11]
+  destroyed  22  (58%)    [22]
+Small buildings (<=3000 px, less reliable): 35 total      new score (old texture-only in brackets)
+  intact     13  (37%)    [11]
+  damaged    10  (29%)    [13]
+  destroyed  12  (34%)    [11]
+
+Roads: share before 10.41%, after 7.97%
+Share of before-roads lost (after speck filter): 12.6%
+Lost-road segments (>= 150 px): 42
+Destroyed buildings within 25 px of a lost road: 10 of 34
+
+Against your 40 hand labels: exact 78%, within one level 98%
+  rows = you, columns = method:   intact damaged destroyed
+  intact           6       1         1
+  damaged          1      11         4
+  destroyed        0       2        14
+
+Caveats: score = average of z-scored texture and SSIM change; cutoffs (-0.75, 0.00) were chosen
+from 40 hand labels by one person, so expect roughly 70-75%% exact agreement on new buildings;
+tree-covered buildings are missed, merged blobs get one label; lost roads mean 'needs checking'.
