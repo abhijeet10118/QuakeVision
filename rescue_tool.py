@@ -25,10 +25,10 @@ AUTO_R = 7              # px around a lost-road segment treated as damaged road
 USER_R = 15             # px around each click when you mark damaged road
 MIN_ROAD_SEG = 150      # ignore lost-road specks smaller than this
 PENALTY = 8.0           # cost of driving on damaged road (normal road = 1)
-BRIDGE_PX = 10          # join road pieces whose ends are closer than this
+BRIDGE_PX = 30          # join road pieces whose closest points are nearer than this (one link per pair)
 BRIDGE_COST = 3.0       # extra cost of those joins
 PRIO_DESTROYED = 1.5    # weight of destroyed buildings (damaged = 1.0). 1.0 = no priority
-MAX_SNAP = 80           # building farther than this from a mapped road is not routed to
+MAX_SNAP = 120          # a building farther than this from the road network the teams are on is not routed to
 MPP = None              # metres per pixel if you know it, e.g. 0.3. None = report pixels
 # ----------------------------------------------------------
 
@@ -126,8 +126,14 @@ def init():
     if len(pr):
         pr = pr[comp[pr[:, 0]] != comp[pr[:, 1]]]
     if len(pr):
-        ba, bb = pr[:, 0], pr[:, 1]
-        bd = np.hypot(*(xy[ba] - xy[bb]).T)
+        d = np.hypot(*(xy[pr[:, 0]] - xy[pr[:, 1]]).T)
+        ca, cb = comp[pr[:, 0]], comp[pr[:, 1]]
+        key = np.minimum(ca, cb).astype(np.int64) * ncomp + np.maximum(ca, cb)
+        order = np.lexsort((d, key))                   # by piece pair, then by distance
+        ks = key[order]
+        first = np.ones(len(order), bool); first[1:] = ks[1:] != ks[:-1]
+        sel = order[first]                             # closest link for each pair of pieces
+        ba, bb, bd = pr[sel, 0], pr[sel, 1], d[sel]
     else:
         ba = bb = np.zeros(0, np.int64); bd = np.zeros(0)
     _, comp2 = connected_components(coo_matrix(
@@ -153,7 +159,8 @@ def init():
         d, j = tree.query(q)
         k = int(np.argmin(d))
         bld.append(dict(id=i, label=r["label"], area=int(stats[i, cv2.CC_STAT_AREA]),
-                        bbox=(int(x0), int(y0), int(w), int(h)), node=int(j[k]), snap=float(d[k])))
+                        bbox=(int(x0), int(y0), int(w), int(h)), node=int(j[k]), snap=float(d[k]),
+                        snap0=float(d[k]), node0=int(j[k]), q=q))
     if mismatch:
         print("WARNING: %d buildings in %s do not match the building mask (ids or areas differ)."
               % (mismatch, DAMAGE_CSV))
@@ -164,7 +171,7 @@ def init():
         len(bld), len(targets),
         sum(t["label"] == "damaged" for t in targets), sum(t["label"] == "destroyed" for t in targets)))
 
-    G.update(after=after, H=H, W=W, pts=pts, V=V, tree=tree, E=dict(ea=ea, eb=eb, es=es, ba=ba, bb=bb, bd=bd),
+    G.update(after=after, H=H, W=W, pts=pts, V=V, tree=tree, comp=comp2, E=dict(ea=ea, eb=eb, es=es, ba=ba, bb=bb, bd=bd),
              auto_block=auto_block, skel=skel, labels=labels, bld=bld, targets=targets,
              dirty=True, show_b=True, plain=None, pen=None, node_blocked=None)
     G["base_b"], G["base_nb"] = make_bases()
@@ -220,8 +227,8 @@ def path_between(pred_row, src, dst):
 
 def path_stats(nodes):
     p = G["pts"][nodes]
-    length = float(np.hypot(*np.diff(p, axis=0).T).sum()) if len(p) > 1 else 0.0
-    return length, int(G["node_blocked"][nodes].sum())
+    steps = np.hypot(*np.diff(p, axis=0).T) if len(p) > 1 else np.zeros(0)
+    return float(steps.sum()), int(G["node_blocked"][nodes].sum()), int((steps > 1.5).sum())
 
 
 def two_point_route(p1, p2):
@@ -241,8 +248,18 @@ def plan(team_xy):
     ensure_graph()
     K = len(team_xy)
     tn = [snap_node(x, y)[0] for x, y in team_xy]
+    comp = G["comp"]
+    sizes = np.bincount(comp)
+    team_sizes = [100.0 * sizes[comp[n]] / G["V"] for n in tn]
+    sub = np.nonzero(np.isin(comp, list(set(comp[tn]))))[0]
+    subtree = cKDTree(G["pts"][sub][:, ::-1].astype(float))
+    for t in G["targets"]:                              # nearest road in the teams' own network
+        d, j = subtree.query(t["q"])
+        k = int(np.argmin(d))
+        t["node"], t["snap"] = int(sub[j[k]]), float(d[k])
     targets = [t for t in G["targets"] if t["snap"] <= MAX_SNAP]
     far = [t for t in G["targets"] if t["snap"] > MAX_SNAP]
+    resnapped = sum(1 for t in targets if comp[t["node0"]] not in set(comp[tn]))   # first-choice road was another piece
     N = len(targets)
     srcs = tn + [t["node"] for t in targets]
     dist, pred = dijkstra(G["pen"], directed=False, indices=srcs, return_predecessors=True)
@@ -354,9 +371,11 @@ def plan(team_xy):
             pos = K + t
         if not nodes:
             nodes = [tn[k]]
-        length, dam = path_stats(nodes)
-        teams.append(dict(start=tn[k], nodes=nodes, stops=stops, cost=cum, length=length, damaged_px=dam))
-    return dict(teams=teams, unreachable=unreachable, far=far)
+        length, dam, gaps = path_stats(nodes)
+        walk = sum(s["target"]["snap"] for s in stops)
+        teams.append(dict(start=tn[k], nodes=nodes, stops=stops, cost=cum, length=length,
+                          damaged_px=dam, gaps=gaps, walk=walk))
+    return dict(teams=teams, unreachable=unreachable, far=far, resnapped=resnapped, team_sizes=team_sizes)
 
 
 def summarize(res):
@@ -365,8 +384,14 @@ def summarize(res):
     lines.append("PLAN: %d buildings assigned to %d teams" % (tot, len(res["teams"])))
     for k, t in enumerate(res["teams"], 1):
         nd = sum(s["target"]["label"] == "destroyed" for s in t["stops"])
-        lines.append("  team %d: %2d stops (%d destroyed), travel %s, %s on damaged road"
-                     % (k, len(t["stops"]), nd, fmt(t["length"]), fmt(t["damaged_px"])))
+        lines.append("  team %d: %2d stops (%d destroyed), travel %s, %s on damaged road, %d gap crossings, %s on foot from road"
+                     % (k, len(t["stops"]), nd, fmt(t["length"]), fmt(t["damaged_px"]), t["gaps"], fmt(t["walk"])))
+    small = [k + 1 for k, v in enumerate(res["team_sizes"]) if v < 50]
+    if small:
+        lines.append("  WARNING: team(s) %s sit on a small disconnected piece of road; move them onto the main roads" % small)
+    if res["resnapped"]:
+        lines.append("  %d buildings were attached to the teams' road network because their nearest road piece is disconnected"
+                     % res["resnapped"])
     if res["unreachable"]:
         lines.append("  NOT reachable by road network: building ids %s"
                      % [s["id"] for s in res["unreachable"]])
@@ -379,11 +404,12 @@ def summarize(res):
 def export_plan(res, path="plan_routes.csv"):
     with open(path, "w", newline="") as f:
         w = csv.writer(f)
-        w.writerow(["team", "stop", "building_id", "label", "arrival_cost", "access_x", "access_y"])
+        w.writerow(["team", "stop", "building_id", "label", "arrival_cost", "access_x", "access_y", "walk_from_road"])
         for k, t in enumerate(res["teams"], 1):
             for i, s in enumerate(t["stops"], 1):
                 py, px = G["pts"][s["node"]]
-                w.writerow([k, i, s["target"]["id"], s["target"]["label"], round(s["arrival"], 1), int(px), int(py)])
+                w.writerow([k, i, s["target"]["id"], s["target"]["label"], round(s["arrival"], 1), int(px), int(py),
+                            round(s["target"]["snap"], 1)])
     return path
 
 
@@ -415,6 +441,9 @@ def polyline(canvas, nodes, color, thick):
     if len(p) > 1:
         cv2.polylines(canvas, [p], False, (0, 0, 0), thick + 2)
         cv2.polylines(canvas, [p], False, color, thick)
+        q = p.reshape(-1, 2)
+        for i in np.nonzero(np.hypot(*np.diff(q.astype(float), axis=0).T) > 1.5)[0]:
+            cv2.line(canvas, tuple(int(v) for v in q[i]), tuple(int(v) for v in q[i + 1]), (255, 255, 255), 2)
 
 
 def draw():
@@ -440,6 +469,14 @@ def draw():
                 cv2.circle(canvas, (int(px), int(py)), 11, (0, 0, 0), -1)
                 cv2.circle(canvas, (int(px), int(py)), 9, col, -1)
                 cv2.putText(canvas, str(i), (int(px) - 6, int(py) + 5), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 0, 0), 2)
+    if state["plan"]:
+        for b in state["plan"]["unreachable"] + state["plan"]["far"]:
+            x0, y0, w, h = b["bbox"]
+            cx, cy = x0 + w // 2, y0 + h // 2
+            cv2.line(canvas, (cx - 14, cy - 14), (cx + 14, cy + 14), (0, 0, 0), 7)
+            cv2.line(canvas, (cx - 14, cy + 14), (cx + 14, cy - 14), (0, 0, 0), 7)
+            cv2.line(canvas, (cx - 14, cy - 14), (cx + 14, cy + 14), (255, 255, 255), 3)
+            cv2.line(canvas, (cx - 14, cy + 14), (cx + 14, cy - 14), (255, 255, 255), 3)
     for k, (x, y) in enumerate(state["team_xy"]):
         col = TEAM_COLORS[k % len(TEAM_COLORS)]
         cv2.rectangle(canvas, (x - 12, y - 12), (x + 12, y + 12), (0, 0, 0), 5)
@@ -456,7 +493,7 @@ def draw():
     lines = ["mode: " + mode_help,
              "r route  m plan teams  b mark damaged road  u undo  c clear  s save  e export  v buildings  p picture  q quit",
              "buildings: green intact, orange damaged, yellow destroyed | roads: red = lost, magenta = marked damaged",
-             "route: yellow = shortest, green = least damage | plan: one colour per team, numbers = visit order",
+             "route: yellow = shortest, green = least damage | plan: one colour per team, numbers = visit order | white X = not reachable, white link = assumed gap in road",
              state["msg"]]
     for k, t in enumerate(lines):
         cv2.putText(show, t, (8, 18 + 19 * k), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (0, 0, 0), 3)
@@ -475,9 +512,9 @@ def finish_route():
     if r["shortest"] is None or r["least"] is None:
         state["msg"] = "no connected road between these points (gap in the mapped network)"
     else:
-        ls, ds = path_stats(r["shortest"]); ll, dl = path_stats(r["least"])
-        state["msg"] = "shortest %s (%s on damaged road) | least damage %s (%s on damaged road), %+.0f%% longer" % (
-            fmt(ls), fmt(ds), fmt(ll), fmt(dl), 100 * (ll - ls) / max(ls, 1))
+        ls, ds, _ = path_stats(r["shortest"]); ll, dl, gl = path_stats(r["least"])
+        state["msg"] = "shortest %s (%s on damaged road) | least damage %s (%s on damaged road, %d gap crossings), %+.0f%% longer" % (
+            fmt(ls), fmt(ds), fmt(ll), fmt(dl), gl, 100 * (ll - ls) / max(ls, 1))
     print(state["msg"])
 
 
